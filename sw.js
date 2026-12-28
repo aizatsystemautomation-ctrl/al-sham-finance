@@ -1,4 +1,4 @@
-// Other Income update — network-only navigation, no finance records cached.
+// Other Income January 2026 update — network-only navigation, no finance records cached.
 self.addEventListener('install', e=>e.waitUntil(self.skipWaiting()))
 self.addEventListener('activate', e=>e.waitUntil(self.clients.claim()))
 self.addEventListener('fetch',e=>{
