@@ -610,16 +610,84 @@ function parseDate(s,yr){
  m=t.match(/^(\d\d?)-?(\d\d?|[A-Z]{3})(?:-(\d{2}|\d{4}))?$/);if(!m)return null;
  return [m[3]?+m[3]+(m[3].length===2?2000:0):yr,Number(m[2])||H.findIndex(h=>h.slice(0,3).toUpperCase()===m[2])+1,+m[1]]
 }
+// Maybank current accounts use a signed amount next to an unsigned running balance.
+// "Tarikh masuk" labels the posting date, never the money-in column.
+function signedBankPage(lines,yr,month,stats){
+ const rowText=l=>l.cells.map(c=>c.t).join(' ').replace(/\s+/g,' ').trim();
+ const header=lines.find(l=>/\bENTRY DATE\b/i.test(rowText(l))&&/\bTRANSACTION AMOUNT\b/i.test(rowText(l))&&/\bSTATEMENT BALANCE\b/i.test(rowText(l)));
+ if(!header)return null;
+ stats.signed=true;
+ const amountCol=header.cells.find(c=>/^TRANSACTION AMOUNT$/i.test(c.t));
+ const balanceCol=header.cells.find(c=>/^STATEMENT BALANCE$/i.test(c.t));
+ const dateLabel=lines.find(l=>l.y>header.y&&/\bSTATEMENT DATE\b/i.test(rowText(l)));
+ if(dateLabel){
+  const nearby=lines.filter(l=>Math.abs(l.y-dateLabel.y)<=18);
+  const dates=nearby.flatMap(l=>l.cells.filter(c=>/^\d{1,2}[./-]\d{1,2}[./-](?:\d{2}|\d{4})$/.test(c.t)));
+  if(dates.length===1){
+   const dt=parseDate(dates[0].t,yr);
+   if(dt&&dt[1]>=1&&dt[1]<=12){
+    stats.dated=true;
+    if(dt[0]!==yr||dt[1]!==month)throw Error('Statement dated '+H[dt[1]-1]+' '+dt[0]+'. Select that month and year, then upload again.');
+   }
+  }
+ }
+ const found=[];
+ for(const l of lines){
+  if(l.y>=header.y)continue;
+  const all=rowText(l).replace(/[−–]/g,'-');
+  const summary=all.match(/^TOTAL\s+(CREDIT|DEBIT)S?\s*:?\s*(?:RM\s*)?([\d,]+\.\d\d)[+-]?$/i);
+  if(summary){
+   const key=summary[1].toUpperCase()==='CREDIT'?'creditTotal':'debitTotal';
+   if(stats[key]!=null)throw Error('Multiple statement summaries found. Upload one monthly statement at a time.');
+   stats[key]=Number(summary[2].replace(/[,\.]/g,''));
+   continue;
+  }
+  const date=all.match(/^(\d{1,2}[./-]\d{1,2}(?:[./-](?:\d{4}|\d{2}))?)(?=\s|$)/);
+  if(!date||/\b(?:beginning|ending|opening|closing|ledger) balance\b/i.test(all))continue;
+  const dt=parseDate(date[1],yr);
+  if(!dt||dt[0]!==yr||dt[1]!==month||dt[2]<1||dt[2]>new Date(yr,month,0).getDate()){stats.outside++;continue}
+  // Read the amount band only. When text is merged, require a trailing balance.
+  let match;
+  if(amountCol&&balanceCol&&balanceCol.x>amountCol.x){
+   const half=(balanceCol.x-amountCol.x)/2;
+   const band=l.cells.filter(c=>c.x>=amountCol.x-half&&c.x<amountCol.x+half).map(c=>c.t).join('').replace(/[−–]/g,'-').replace(/\s+/g,'');
+   match=band.match(/^(?:RM)?(\d{1,3}(?:,\d{3})*|\d+)\.(\d\d)([+-])$/i);
+  }
+  if(!match)match=all.match(/(?:^|\s)(?:RM\s*)?(\d{1,3}(?:,\d{3})*|\d+)\.(\d\d)\s*([+-])\s+[-+]?\d[\d,]*\.\d\d(?:\s*(?:DR|CR|[+-]))?$/i);
+  if(!match){stats.skipped++;continue}
+  const sen=Number(match[1].replaceAll(',','')+match[2]);
+  if(!Number.isSafeInteger(sen)||sen<=0||sen>99999999999){stats.skipped++;continue}
+  if(match[3]==='-'){stats.debits=(stats.debits||0)+1;stats.debitSen=(stats.debitSen||0)+sen;continue}
+  found.push({day:dt[2],week:Math.min(3,Math.floor((dt[2]-1)/7)),sen,line:all.slice(0,220),page:stats.page});
+ }
+ return found
+}
+function checkBankPDF(rows,stats,yr,month){
+ if(!stats.text)throw Error('No selectable text found. Use the original bank PDF instead of a scan.');
+ const total=addSen(rows.map(r=>r.sen));
+ if(stats.creditTotal!=null&&stats.creditTotal!==total)throw Error('Detected '+M(total)+' but the statement shows TOTAL CREDIT '+M(stats.creditTotal)+'. Check the month and use the complete PDF.');
+ if(stats.debitTotal!=null&&stats.debitTotal!==(stats.debitSen||0))throw Error('Debit totals do not match the statement. Check for missing pages or use manual totals.');
+ if(!rows.length){
+  if(stats.outside)throw Error('No matching credits for '+H[month-1]+' '+yr+'. Check the selected month and year.');
+  if(stats.debits&&!stats.skipped)throw Error('Only debits found for this month.');
+  throw Error('Could not identify credit amounts for '+H[month-1]+' '+yr+'. Check the statement layout.');
+ }
+ return {rows,stats}
+}
 function scanPage(items,yr,month,stats){
  const lines=[],found=[];
  for(const it of items.filter(x=>x.str?.trim()).sort((a,b)=>b.transform[5]-a.transform[5])){
   let line=lines.at(-1);if(!line||Math.abs(line.y-it.transform[5])>2.6){line={y:it.transform[5],cells:[]};lines.push(line)}
   const t=it.str.trim(),x=it.transform[4];line.cells.push({t,x:x+it.width/2})
  }
+ if(lines.length)stats.text=true;
+ for(const line of lines)line.cells.sort((a,b)=>a.x-b.x);
+ const signedRows=signedBankPage(lines,yr,month,stats);
+ if(signedRows!==null)return signedRows;
  let heads=[];
  for(const line of lines){
   const cells=line.cells.sort((a,b)=>a.x-b.x),all=cells.map(c=>c.t).join(' ');
-  let cols=cells.map(c=>({...c,type:/\b(credit|credits|deposit|deposits|kredit|masuk)\b/i.test(c.t)?'in':/\b(debit|withdrawals?|balance|baki|keluar|pengeluaran)\b/i.test(c.t)?'out':''})).filter(c=>c.type);
+  let cols=cells.map(c=>({...c,type:/\b(credit|credits|deposit|deposits|kredit|wang masuk|duit masuk|money in)\b/i.test(c.t)?'in':/\b(debit|withdrawals?|balance|baki|keluar|pengeluaran)\b/i.test(c.t)?'out':''})).filter(c=>c.type);
   if(cols.some(c=>c.type==='in')&&cols.some(c=>c.type==='out')){heads=cols;continue}
   if(/opening balance|closing balance|balance (brought|carried)|baki (awal|akhir)|total credits/i.test(all))continue;
   const match=all.match(/^(\d{4}[./-]\d{1,2}[./-]\d{1,2}|\d{1,2}[./ -](?:\d{1,2}|[A-Za-z]{3})(?:[./ -](?:\d{4}|\d{2}))?|\d{1,2}[A-Za-z]{3})(?=\s|$)/);
@@ -651,9 +719,9 @@ async function readPDF(file,year,month){
  const stats={skipped:0,outside:0},rows=[];
  for(let n=1;n<=doc.numPages;n++){
   const page=await doc.getPage(n),content=await page.getTextContent();
-  rows.push(...scanPage(content.items,year,month,stats));page.cleanup();
+  stats.page=n;rows.push(...scanPage(content.items,year,month,stats));page.cleanup();
  }
- return {rows,stats}
+ return checkBankPDF(rows,stats,year,month)
  }finally{await job.destroy()}
 }
 function incomeLines(m){
@@ -668,7 +736,7 @@ function bankView(t,total){
  if(!G.bank)return '<section class=error>Bank collections unavailable. Check the Finance SQL installation and refresh.</section>';
  return '<section class=bankBox><div class=row><h2>Bank collections · '+t+'</h2><strong>'+(total===null?'Pending':M(total))+'</strong></div>'+
  (prev?'<p>Historical monthly entry '+M(prev.sen)+' retained for reference only. Enter the weekly bank totals separately.</p>':'')+
- '<div class=tools><button id=manualBank>Enter manually</button><button id=pdfBank class=primary>Upload bank PDF</button><input hidden type=file id=bankFile accept=".pdf,application/pdf"></div>'+
+ '<div class=tools><button id=manualBank>Enter manually</button><button id=pdfBank class=primary>Upload bank PDF</button><small>PDF reader v2</small><input hidden type=file id=bankFile accept=".pdf,application/pdf"></div>'+
  '<p id=scanStatus role=status></p><div hidden id=review></div>'+
  '<form id=bankForm><div class=bankGrid><b>Collection</b><b>Bank in (RM)</b><b>Special adjustment (− RM)</b><b>Net</b>'+
  weeks.map((w,i)=>'<span>'+w+'<small>'+[1,8,15,22][i]+'–'+[7,14,21,end][i]+'</small></span>'+['gross','deductions'].map((k,n)=>'<input aria-label="'+w+(n?' MathTrix deduction':' bank credits')+'" id="'+k+i+'" type=number inputmode=decimal min=0 max=999999999.99 step=0.01 required placeholder="0.00" value="'+(b?(b[k][i]/100).toFixed(2):n?'0.00':'')+'">').join('')+'<strong id=net'+i+'></strong>').join('')+'</div>'+
@@ -702,22 +770,25 @@ function wireBank(){
   return {gross,deductions,ok}
  }
  form.oninput=e=>{dirty=true;if(e.target.id.startsWith('gross')&&source==='PDF')source='PDF + edits';preview()};
- _('#manualBank').onclick=()=>{if(scanning||posting)return;review.hidden=true;review.replaceChildren();status.textContent='';source='Manual';preview();_('#gross0').focus()};
+ _('#manualBank').onclick=()=>{if(scanning||posting)return;review.hidden=true;review.replaceChildren();review.onchange=null;status.textContent='';source='Manual';preview();_('#gross0').focus()};
  _('#addSpecial').onclick=()=>{if(!G.otherIncome)return;otherIncomeDialog();_('#otherForm').detail.value='MathTrix % + Utility Allocation';};
  _('#addSpecial').disabled=!G.otherIncome;
  _('#pdfBank').onclick=()=>{if(!posting&&!scanning)file.click()};
  file.onchange=async()=>{
-  const f=file.files[0];if(!f)return;file.value='';scanning=true;review.hidden=true;review.replaceChildren();status.textContent='Reading PDF on this device…';preview();
+  const f=file.files[0];if(!f)return;file.value='';scanning=true;review.hidden=true;review.replaceChildren();review.onchange=null;status.textContent='Reading PDF on this device…';preview();
   try{
    const {rows,stats}=await readPDF(f,yr,m+1);if(!form.isConnected)return;
-   if(!rows.length)throw Error('No clear credit entries for this month. Use a text-based bank PDF or enter weekly totals manually.');
+   const checked=stats.creditTotal!=null;
+   status.textContent=H[m]+' '+yr+' · '+rows.length+' credits · '+(checked?'Matched TOTAL CREDIT '+M(stats.creditTotal):'Check detected total '+M(addSen(rows.map(r=>r.sen)))+' against the PDF')+
+    (stats.signed?' · '+(stats.debits||0)+' debits excluded':'')+
+    (stats.skipped?' · '+stats.skipped+' other dated rows excluded':'')+(stats.outside?' · '+stats.outside+' outside period':'')+
+    (stats.dated?' · Statement month verified.':' · Dates without a year use the selected year.');
    review.hidden=false;
-   status.textContent=rows.length+' possible credits · '+stats.skipped+' dated rows excluded or unclear · '+stats.outside+' outside period. Verify against the original statement. Dates without a year use the selected year.';
    const seen=new Set();
-   review.innerHTML='<p>Untick transfers, duplicates and Other Income already recorded. Check the credit total against the PDF before applying.</p><div class=panel><table><thead><tr><th>Use</th><th>PDF row</th><th>Amount</th></tr></thead><tbody>'+rows.map((r,i)=>{const dup=seen.has(r.line);seen.add(r.line);return '<tr><td><input aria-label="Use row '+(i+1)+'" type=checkbox '+(dup?'':'checked')+'></td><td>'+(dup?'Possible duplicate · ':'')+ts(r.line)+'</td><td>'+M(r.sen)+'</td></tr>'}).join('')+'</tbody></table></div><p id=scanTotal></p><button id=applyPDF>Use reviewed totals</button>';
-   function recalc(){const totals=[0,0,0,0];review.querySelectorAll('input').forEach((x,i)=>{if(x.checked)totals[rows[i].week]+=rows[i].sen});_('#scanTotal').textContent='Selected credits · '+M(addSen(totals));return totals}
+   review.innerHTML='<p>Untick transfers, duplicates and Other Income already recorded. Check the credit total against the PDF before applying.</p><div class=panel><table><thead><tr><th>Use</th><th>PDF row</th><th>Amount</th></tr></thead><tbody>'+rows.map((r,i)=>{const dup=seen.has(r.line);seen.add(r.line);return '<tr><td><input aria-label="Use row '+(i+1)+'" type=checkbox '+(dup?'':'checked')+'></td><td>'+(dup?'Possible duplicate · ':'')+(r.page?'p. '+r.page+' · ':'')+ts(r.line)+'</td><td>'+M(r.sen)+'</td></tr>'}).join('')+'</tbody></table></div><p id=scanTotal></p><button id=applyPDF>Use reviewed totals</button>';
+   function recalc(){const totals=[0,0,0,0];review.querySelectorAll('input').forEach((x,i)=>{if(x.checked)totals[rows[i].week]+=rows[i].sen});_('#scanTotal').textContent=weeks.map((w,i)=>w+' '+M(totals[i])).join(' · ')+' | Selected credits '+M(addSen(totals));return totals}
    review.onchange=recalc;recalc();
-   _('#applyPDF').onclick=()=>{const totals=recalc();if(!addSen(totals)||!confirm('Replace all four bank-in fields with '+M(addSen(totals))+'? Existing deductions stay in place. Check every week before saving.'))return;totals.forEach((v,i)=>_('#gross'+i).value=(v/100).toFixed(2));dirty=true;source='PDF';review.hidden=true;review.replaceChildren();review.onchange=null;status.textContent='Review weekly amounts, then save the month.';preview()};
+   _('#applyPDF').onclick=()=>{const totals=recalc();if(!addSen(totals)||!confirm('Replace all four bank-in fields with '+M(addSen(totals))+'? Existing deductions stay in place. Check every week before saving.'))return;totals.forEach((v,i)=>_('#gross'+i).value=(v/100).toFixed(2));dirty=true;source='PDF';review.hidden=true;review.replaceChildren();review.onchange=null;status.textContent='Applied '+M(addSen(totals))+' to the form. Check adjustments, then Save month.';preview()};
   }catch(e){if(form.isConnected)status.textContent='PDF not applied. '+(e.name==='PasswordException'?'Use an unlocked copy.':e.message)+' Manual entry is available.'}
   finally{scanning=false;if(form.isConnected)preview()}
  };

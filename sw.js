@@ -1,4 +1,4 @@
-// Weekly bank collections update — network-only navigation, no finance records cached.
+// Bank PDF reader v2 — network-only navigation, no finance records cached.
 self.addEventListener('install', e=>e.waitUntil(self.skipWaiting()))
 self.addEventListener('activate', e=>e.waitUntil(self.clients.claim()))
 self.addEventListener('fetch',e=>{
